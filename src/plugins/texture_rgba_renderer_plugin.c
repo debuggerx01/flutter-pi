@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 #include <pthread.h>
 
@@ -17,14 +18,114 @@
     #define GL_RGBA8_OES 0x8058
 #endif
 
-
-#ifndef GL_BGRA_EXT
-    #define GL_BGRA_EXT 0x80E1
+#ifndef GL_LUMINANCE
+    #define GL_LUMINANCE 0x1909
 #endif
 
-// 保存 engine 引用及方法指针表
+#ifndef GL_LUMINANCE_ALPHA
+    #define GL_LUMINANCE_ALPHA 0x190A
+#endif
+
 static FlutterEngine global_engine = NULL;
 static FlutterEngineProcTable *g_procs = NULL;
+
+static const char *yuv_vertex_shader_src =
+    "attribute vec4 a_position;\n"
+    "attribute vec2 a_texCoord;\n"
+    "varying vec2 v_texCoord;\n"
+    "void main() {\n"
+    "    gl_Position = a_position;\n"
+    "    v_texCoord = a_texCoord;\n"
+    "}\n";
+
+static const char *yuv_fragment_shader_src =
+    "precision mediump float;\n"
+    "varying vec2 v_texCoord;\n"
+    "uniform sampler2D y_tex;\n"
+    "uniform sampler2D uv_tex;\n"
+    "void main() {\n"
+    "    float y = texture2D(y_tex, v_texCoord).r;\n"
+    "    float u = texture2D(uv_tex, v_texCoord).r - 0.5;\n"
+    "    float v = texture2D(uv_tex, v_texCoord).a - 0.5;\n"
+    "    gl_FragColor = vec4(\n"
+    "        y + 1.402 * v,\n"
+    "        y - 0.344136 * u - 0.714136 * v,\n"
+    "        y + 1.772 * u,\n"
+    "        1.0);\n"
+    "}\n";
+
+static GLuint yuv_program = 0;
+static GLint yuv_attr_position = -1;
+static GLint yuv_attr_texcoord = -1;
+static GLint yuv_uniform_y_tex = -1;
+static GLint yuv_uniform_uv_tex = -1;
+
+static GLuint compile_shader(GLenum type, const char *source) {
+    GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &source, NULL);
+    glCompileShader(shader);
+    GLint compiled = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    if (!compiled) {
+        GLint len = 0;
+        glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &len);
+        if (len > 0) {
+            char *log = (char *) malloc(len);
+            glGetShaderInfoLog(shader, len, NULL, log);
+            fprintf(stderr, "[texture_rgba_renderer] shader compile error: %s\n", log);
+            free(log);
+        }
+        glDeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+
+static bool ensure_yuv_program(void) {
+    if (yuv_program != 0)
+        return true;
+
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, yuv_vertex_shader_src);
+    if (vs == 0) return false;
+
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, yuv_fragment_shader_src);
+    if (fs == 0) {
+        glDeleteShader(vs);
+        return false;
+    }
+
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+
+    GLint linked = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        GLint len = 0;
+        glGetProgramiv(prog, GL_INFO_LOG_LENGTH, &len);
+        if (len > 0) {
+            char *log = (char *) malloc(len);
+            glGetProgramInfoLog(prog, len, NULL, log);
+            fprintf(stderr, "[texture_rgba_renderer] program link error: %s\n", log);
+            free(log);
+        }
+        glDeleteProgram(prog);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        return false;
+    }
+
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+    yuv_program = prog;
+    yuv_attr_position = glGetAttribLocation(prog, "a_position");
+    yuv_attr_texcoord = glGetAttribLocation(prog, "a_texCoord");
+    yuv_uniform_y_tex = glGetUniformLocation(prog, "y_tex");
+    yuv_uniform_uv_tex = glGetUniformLocation(prog, "uv_tex");
+    return true;
+}
 
 struct std_value_hack {
     int type;
@@ -48,9 +149,13 @@ typedef struct texture_data {
     int height;
     uint8_t *buffer;
     size_t buffer_size;
-    GLuint gl_texture_id;
     bool is_dirty;
-    bool is_allocated;
+
+    GLuint y_texture_id;
+    GLuint uv_texture_id;
+    GLuint fbo;
+    GLuint rgb_texture_id;
+    bool allocated;
     int allocated_width;
     int allocated_height;
 
@@ -60,10 +165,13 @@ typedef struct texture_data {
 static texture_data_t *textures_head = NULL;
 static pthread_mutex_t texture_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-
 #define MAX_ABANDONED_TEXTURES 64
 static GLuint abandoned_texture_ids[MAX_ABANDONED_TEXTURES];
 static int abandoned_texture_count = 0;
+
+#define MAX_ABANDONED_FBOS 16
+static GLuint abandoned_fbo_ids[MAX_ABANDONED_FBOS];
+static int abandoned_fbo_count = 0;
 
 static texture_data_t *find_texture(const int64_t key) {
     texture_data_t *curr = textures_head;
@@ -95,11 +203,24 @@ static bool close_texture(const int64_t key) {
             texture_data_t *to_delete = *curr;
             *curr = to_delete->next;
 
-            // 安全策略：不在此处(Platform线程)直接调用 glDeleteTextures，防止 GPU 驱动死锁崩溃
-            // 将 gl_texture_id 放入废弃队列，交给下一个 Render 帧处理
-            if (to_delete->gl_texture_id != 0) {
+            if (to_delete->y_texture_id != 0) {
                 if (abandoned_texture_count < MAX_ABANDONED_TEXTURES) {
-                    abandoned_texture_ids[abandoned_texture_count++] = to_delete->gl_texture_id;
+                    abandoned_texture_ids[abandoned_texture_count++] = to_delete->y_texture_id;
+                }
+            }
+            if (to_delete->uv_texture_id != 0) {
+                if (abandoned_texture_count < MAX_ABANDONED_TEXTURES) {
+                    abandoned_texture_ids[abandoned_texture_count++] = to_delete->uv_texture_id;
+                }
+            }
+            if (to_delete->rgb_texture_id != 0) {
+                if (abandoned_texture_count < MAX_ABANDONED_TEXTURES) {
+                    abandoned_texture_ids[abandoned_texture_count++] = to_delete->rgb_texture_id;
+                }
+            }
+            if (to_delete->fbo != 0) {
+                if (abandoned_fbo_count < MAX_ABANDONED_FBOS) {
+                    abandoned_fbo_ids[abandoned_fbo_count++] = to_delete->fbo;
                 }
             }
 
@@ -116,7 +237,7 @@ static bool close_texture(const int64_t key) {
     return false;
 }
 
-static bool on_rgba(const int64_t key, const uint8_t *data, const size_t length, const int width, const int height) {
+static bool on_yuv(const int64_t key, const uint8_t *data, const size_t length, const int width, const int height) {
     pthread_mutex_lock(&texture_mutex);
     texture_data_t *tex = find_texture(key);
     if (tex != NULL) {
@@ -137,6 +258,108 @@ static bool on_rgba(const int64_t key, const uint8_t *data, const size_t length,
     return false;
 }
 
+static void init_gl_texture(GLuint *tex_id) {
+    glGenTextures(1, tex_id);
+    glBindTexture(GL_TEXTURE_2D, *tex_id);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+static bool render_yuv_to_rgb(texture_data_t *tex) {
+    if (!ensure_yuv_program())
+        return false;
+
+    if (tex->y_texture_id == 0)
+        init_gl_texture(&tex->y_texture_id);
+    if (tex->uv_texture_id == 0)
+        init_gl_texture(&tex->uv_texture_id);
+    if (tex->rgb_texture_id == 0)
+        init_gl_texture(&tex->rgb_texture_id);
+
+    if (tex->fbo == 0) {
+        glGenFramebuffers(1, &tex->fbo);
+    }
+
+    int w = tex->width;
+    int h = tex->height;
+    const uint8_t *y_data = tex->buffer;
+    const uint8_t *uv_data = tex->buffer + w * h;
+
+    glBindTexture(GL_TEXTURE_2D, tex->y_texture_id);
+    if (!tex->allocated || tex->allocated_width != w || tex->allocated_height != h) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, w, h, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, y_data);
+    } else {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_LUMINANCE, GL_UNSIGNED_BYTE, y_data);
+    }
+
+    glBindTexture(GL_TEXTURE_2D, tex->uv_texture_id);
+    if (!tex->allocated || tex->allocated_width != w || tex->allocated_height != h) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, w / 2, h / 2, 0, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, uv_data);
+    } else {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w / 2, h / 2, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, uv_data);
+    }
+
+    glBindTexture(GL_TEXTURE_2D, tex->rgb_texture_id);
+    if (!tex->allocated || tex->allocated_width != w || tex->allocated_height != h) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        tex->allocated = true;
+        tex->allocated_width = w;
+        tex->allocated_height = h;
+    }
+
+    GLint prev_fbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    GLint prev_viewport[4];
+    glGetIntegerv(GL_VIEWPORT, prev_viewport);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, tex->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex->rgb_texture_id, 0);
+
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(stderr, "[texture_rgba_renderer] FBO incomplete\n");
+        glBindFramebuffer(GL_FRAMEBUFFER, prev_fbo);
+        glViewport(prev_viewport[0], prev_viewport[1], prev_viewport[2], prev_viewport[3]);
+        return false;
+    }
+
+    glViewport(0, 0, w, h);
+    glUseProgram(yuv_program);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex->y_texture_id);
+    glUniform1i(yuv_uniform_y_tex, 0);
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tex->uv_texture_id);
+    glUniform1i(yuv_uniform_uv_tex, 1);
+
+    static const GLfloat vertices[] = {
+        -1.0f, -1.0f, 0.0f, 0.0f,
+         1.0f, -1.0f, 1.0f, 0.0f,
+        -1.0f,  1.0f, 0.0f, 1.0f,
+         1.0f,  1.0f, 1.0f, 1.0f,
+    };
+
+    glVertexAttribPointer(yuv_attr_position, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), vertices);
+    glEnableVertexAttribArray(yuv_attr_position);
+    glVertexAttribPointer(yuv_attr_texcoord, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), vertices + 2);
+    glEnableVertexAttribArray(yuv_attr_texcoord);
+
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    glDisableVertexAttribArray(yuv_attr_position);
+    glDisableVertexAttribArray(yuv_attr_texcoord);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, prev_fbo);
+    glViewport(prev_viewport[0], prev_viewport[1], prev_viewport[2], prev_viewport[3]);
+    glUseProgram(0);
+    glActiveTexture(GL_TEXTURE0);
+
+    return true;
+}
+
 bool rgba_renderer_texture_callback(
     const void *user_data,
     int64_t texture_id,
@@ -150,66 +373,69 @@ bool rgba_renderer_texture_callback(
 
     pthread_mutex_lock(&texture_mutex);
 
-    // 清理废弃的纹理 ID
     if (abandoned_texture_count > 0) {
         glDeleteTextures(abandoned_texture_count, abandoned_texture_ids);
         abandoned_texture_count = 0;
     }
+    if (abandoned_fbo_count > 0) {
+        glDeleteFramebuffers(abandoned_fbo_count, abandoned_fbo_ids);
+        abandoned_fbo_count = 0;
+    }
 
     texture_data_t *tex = find_texture(texture_id);
-    
-    // 如果纹理未准备好数据，拒绝渲染，防止触发 Mali GPU 缺页异常(MMU Fault)
+
     if (tex == NULL || tex->width <= 0 || tex->height <= 0 || tex->buffer == NULL) {
         pthread_mutex_unlock(&texture_mutex);
         return false;
     }
 
-    if (tex->gl_texture_id == 0) {
-        glGenTextures(1, &tex->gl_texture_id);
-        glBindTexture(GL_TEXTURE_2D, tex->gl_texture_id);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    } else {
-        glBindTexture(GL_TEXTURE_2D, tex->gl_texture_id);
-    }
-
     if (tex->is_dirty) {
-        if (!tex->is_allocated || tex->allocated_width != tex->width || tex->allocated_height != tex->height) {
-            // 尺寸变化或首次分配时，才调用 glTexImage2D 重分配显存
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA_EXT, tex->width, tex->height, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, tex->buffer);
-            tex->is_allocated = true;
-            tex->allocated_width = tex->width;
-            tex->allocated_height = tex->height;
-        } else {
-            // 尺寸不变时，使用 glTexSubImage2D 仅更新像素内容
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tex->width, tex->height, GL_BGRA_EXT, GL_UNSIGNED_BYTE, tex->buffer);
+        if (!render_yuv_to_rgb(tex)) {
+            pthread_mutex_unlock(&texture_mutex);
+            return false;
         }
         tex->is_dirty = false;
     }
 
+    if (tex->rgb_texture_id == 0) {
+        pthread_mutex_unlock(&texture_mutex);
+        return false;
+    }
+
     texture_out->target = GL_TEXTURE_2D;
-    texture_out->name = tex->gl_texture_id;
+    texture_out->name = tex->rgb_texture_id;
     texture_out->format = GL_RGBA8_OES;
 
     pthread_mutex_unlock(&texture_mutex);
     return true;
 }
 
-// 暴露出 FFI 供 Dart 侧的高性能 Native.onRgba 调用
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// 通过 __attribute__((visibility("default"))) __attribute__((used)) 保证符号被导出，不被优化掉
+__attribute__((visibility("default"))) __attribute__((used)) int64_t
+FlutterRgbaRendererPluginCreateTexture(int64_t key) {
+    const int64_t tex_id = create_texture(key);
+    if (global_engine && g_procs) {
+        g_procs->RegisterExternalTexture(global_engine, tex_id);
+    }
+    return tex_id;
+}
+
 __attribute__((visibility("default"))) __attribute__((used)) void
-FlutterRgbaRendererPluginOnRgba(void *texture_rgba_ptr, const uint8_t *buffer, int len, int width, int height, int stride_align) {
-    (void) stride_align;
-    // 我们将 key 直接当作 pointer 地址传给 Dart，这里再将其转回 key
+FlutterRgbaRendererPluginCloseTexture(int64_t key) {
+    if (global_engine && g_procs) {
+        g_procs->UnregisterExternalTexture(global_engine, key);
+    }
+    close_texture(key);
+}
+
+__attribute__((visibility("default"))) __attribute__((used)) void
+FlutterRgbaRendererPluginOnYuv(void *texture_rgba_ptr, const uint8_t *buffer, int len, int width, int height) {
     const int64_t key = (intptr_t) texture_rgba_ptr;
 
-    const bool result = on_rgba(key, buffer, (size_t) len, width, height);
+    const bool result = on_yuv(key, buffer, (size_t) len, width, height);
     if (result && global_engine && g_procs) {
         g_procs->MarkExternalTextureFrameAvailable(global_engine, key);
     }
@@ -219,7 +445,6 @@ FlutterRgbaRendererPluginOnRgba(void *texture_rgba_ptr, const uint8_t *buffer, i
 }
 #endif
 
-// Platform Channel Method Call 处理
 static int on_method_call(char *channel, struct platch_obj *object, FlutterPlatformMessageResponseHandle *responsehandle) {
     (void) channel;
 
@@ -262,8 +487,6 @@ static int on_method_call(char *channel, struct platch_obj *object, FlutterPlatf
             g_procs->SendPlatformMessageResponse(global_engine, responsehandle, payload, 2);
         }
         return 0;
-
-        // 处理 Dart 侧请求底层指针的需求
     }
     if (strcmp(method_name, "getTexturePtr") == 0) {
         struct std_value *key_val = stdmap_get_str(args, (char *) "key");
@@ -271,7 +494,6 @@ static int on_method_call(char *channel, struct platch_obj *object, FlutterPlatf
         if (key_val)
             key = AS_HACK(key_val)->type == 3 ? AS_HACK(key_val)->int32_value : AS_HACK(key_val)->int64_value;
 
-        // 直接将 key 当作指针返回 (安全，因为 key 是唯一的且我们在上面做了映射)
         uint8_t payload[10] = { 0x00, 0x04 };
         memcpy(payload + 2, &key, 8);
 
@@ -280,44 +502,7 @@ static int on_method_call(char *channel, struct platch_obj *object, FlutterPlatf
         }
         return 0;
     }
-    if (strcmp(method_name, "onRgba") == 0) {
-        struct std_value *key_val = stdmap_get_str(args, (char *) "key");
-        int64_t key = 0;
-        if (key_val)
-            key = AS_HACK(key_val)->type == 3 ? AS_HACK(key_val)->int32_value : AS_HACK(key_val)->int64_value;
 
-        struct std_value *width_val = stdmap_get_str(args, (char *) "width");
-        int width = 0;
-        if (width_val)
-            width = AS_HACK(width_val)->int32_value;
-
-        struct std_value *height_val = stdmap_get_str(args, (char *) "height");
-        int height = 0;
-        if (height_val)
-            height = AS_HACK(height_val)->int32_value;
-
-        struct std_value *data_val = stdmap_get_str(args, (char *) "data");
-        const uint8_t *data = NULL;
-        size_t data_len = 0;
-        if (data_val) {
-            data = AS_HACK(data_val)->array_data.data;
-            data_len = AS_HACK(data_val)->array_data.size;
-        }
-
-        const bool result = on_rgba(key, data, data_len, width, height);
-
-        if (result && global_engine && g_procs) {
-            g_procs->MarkExternalTextureFrameAvailable(global_engine, key);
-        }
-
-        const uint8_t payload[2] = { 0x00, result ? 0x01 : 0x02 };
-        if (global_engine && g_procs) {
-            g_procs->SendPlatformMessageResponse(global_engine, responsehandle, payload, 2);
-        }
-        return 0;
-    }
-
-    // 找不到 Method 时，发送 NULL, size 0（等于 MethodChannel 的 Not Implemented 信号）
     if (global_engine && g_procs) {
         g_procs->SendPlatformMessageResponse(global_engine, responsehandle, NULL, 0);
     }
